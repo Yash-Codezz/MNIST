@@ -38,17 +38,38 @@ PREVIEW_SIZE = 280
 MODEL_INPUT_SIZE = 28
 ANIMATION_INTERVAL_MS = 16  # ~60 FPS
 
+MODEL_OPTIONS = (
+    ("CNN", "CNN Model.keras"),
+    ("ANN", "ANN Model.keras"),
+)
+
 
 class FashionMNISTApp:
     """Tkinter photo-upload UI with live animated probability bars for Fashion-MNIST."""
 
-    def __init__(self, root: tk.Tk, model_path: str) -> None:
+    def __init__(self, root: tk.Tk, models_dir: str) -> None:
         self.root = root
         self.root.title("Fashion-MNIST Classifier")
         self.root.configure(bg="#121214")
         self.root.resizable(False, False)
 
-        self.model = self._load_keras_model(model_path)
+        self.models_dir = models_dir
+        self._models: dict[str, object] = {}
+        self.available_models = [
+            (key, os.path.join(models_dir, filename))
+            for key, filename in MODEL_OPTIONS
+            if os.path.exists(os.path.join(models_dir, filename))
+        ]
+        if not self.available_models:
+            expected = "\n".join(os.path.join(models_dir, fn) for _, fn in MODEL_OPTIONS)
+            messagebox.showerror(
+                "Model Not Found",
+                f"Could not find any trained model in:\n{models_dir}\n\nExpected:\n{expected}",
+            )
+            raise SystemExit(1)
+
+        self.active_model_key = self.available_models[0][0]
+        self.model = self._get_or_load_model(self.active_model_key)
 
         self.loaded_image: Image.Image | None = None
         self._loaded_sample_28: np.ndarray | None = None
@@ -64,6 +85,15 @@ class FashionMNISTApp:
 
 
     # === Model & Sample Loading ==============================
+
+    def _get_or_load_model(self, model_key: str):
+        if model_key in self._models:
+            return self._models[model_key]
+
+        model_path = dict(self.available_models)[model_key]
+        loaded = self._load_keras_model(model_path)
+        self._models[model_key] = loaded
+        return loaded
 
     @staticmethod
     def _load_keras_model(model_path: str):
@@ -106,14 +136,44 @@ class FashionMNISTApp:
         main_frame.pack(fill="both", expand=True)
 
         # Header
+        header_row = tk.Frame(main_frame, bg="#121214")
+        header_row.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 14))
+
         header = tk.Label(
-            main_frame,
+            header_row,
             text="Fashion-MNIST Classifier",
             font=("Segoe UI", 15, "bold"),
             fg="#F4F4F5",
             bg="#121214",
         )
-        header.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 14))
+        header.pack(side="left")
+
+        model_switch = tk.Frame(header_row, bg="#121214")
+        model_switch.pack(side="right")
+
+        tk.Label(
+            model_switch,
+            text="Model:",
+            font=("Segoe UI", 9),
+            fg="#A1A1AA",
+            bg="#121214",
+        ).pack(side="left", padx=(0, 8))
+
+        self.model_buttons: dict[str, tk.Button] = {}
+        for key, _ in self.available_models:
+            btn = tk.Button(
+                model_switch,
+                text=key,
+                command=lambda k=key: self._select_model(k),
+                font=("Segoe UI", 9, "bold"),
+                relief="flat",
+                padx=12,
+                pady=4,
+                cursor="hand2",
+            )
+            btn.pack(side="left", padx=(4, 0))
+            self.model_buttons[key] = btn
+        self._update_model_buttons()
 
         # Left Panel: Clothing Photo Preview + Controls
         left_card = tk.Frame(
@@ -403,8 +463,34 @@ class FashionMNISTApp:
         centered = Image.new("L", (MODEL_INPUT_SIZE, MODEL_INPUT_SIZE), 0)
         centered.paste(resized, ((MODEL_INPUT_SIZE - new_w) // 2, (MODEL_INPUT_SIZE - new_h) // 2))
 
-        x_input = np.asarray(centered, dtype=np.float32).reshape(1, 784) / 255.0
+        x_input = np.asarray(centered, dtype=np.float32) / 255.0
         return x_input, centered
+
+    def _format_model_input(self, grid_28: np.ndarray) -> np.ndarray:
+        """Reshape a 28x28 normalized array to match the active model's input shape."""
+        input_shape = getattr(self.model, "input_shape", None)
+        if isinstance(input_shape, tuple) and len(input_shape) == 4:
+            return grid_28.reshape(1, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE, 1)
+        return grid_28.reshape(1, MODEL_INPUT_SIZE * MODEL_INPUT_SIZE)
+
+    def _update_model_buttons(self) -> None:
+        for key, btn in self.model_buttons.items():
+            is_active = key == self.active_model_key
+            btn.configure(
+                bg="#F4F4F5" if is_active else "#27272C",
+                fg="#121214" if is_active else "#E4E4E7",
+                activebackground="#E4E4E7" if is_active else "#323238",
+                activeforeground="#121214" if is_active else "#F4F4F5",
+            )
+
+    def _select_model(self, model_key: str) -> None:
+        if model_key == self.active_model_key:
+            return
+        self.active_model_key = model_key
+        self.model = self._get_or_load_model(model_key)
+        self._update_model_buttons()
+        if self._has_image:
+            self._run_prediction()
 
     def _update_preview(self, img_28: Image.Image) -> None:
         preview = img_28.resize((56, 56), Image.Resampling.NEAREST)
@@ -420,21 +506,27 @@ class FashionMNISTApp:
 
         if self._loaded_sample_28 is not None:
             centered_28 = Image.fromarray(self._loaded_sample_28)
-            x_input = self._loaded_sample_28.astype(np.float32).reshape(1, 784) / 255.0
+            grid_28 = self._loaded_sample_28.astype(np.float32) / 255.0
         elif self.loaded_image is not None:
-            x_input, centered_28 = self._preprocess_photo(self.loaded_image)
+            grid_28, centered_28 = self._preprocess_photo(self.loaded_image)
         else:
             return
 
         self._update_preview(centered_28)
 
-        probs = self.model(x_input, training=False).numpy()[0]
-        self.target_probs = probs.astype(np.float32)
+        x_input = self._format_model_input(grid_28)
+        raw_probs = self.model(x_input, training=False).numpy()[0].astype(np.float32)
+        total = float(raw_probs.sum())
+        if total > 0.0 and abs(total - 1.0) > 1e-3:
+            probs = raw_probs / total
+        else:
+            probs = raw_probs
+        self.target_probs = probs
 
         top_idx = int(np.argmax(probs))
         top_conf = float(probs[top_idx]) * 100.0
         self.pred_title.configure(text=CLASS_NAMES[top_idx], fg="#F4F4F5")
-        self.pred_sub.configure(text=f"Confidence: {top_conf:.1f}%")
+        self.pred_sub.configure(text=f"{self.active_model_key} Confidence: {top_conf:.1f}%")
 
     def _animate_bars(self) -> None:
         diff = self.target_probs - self.current_probs
@@ -497,10 +589,10 @@ class FashionMNISTApp:
 # ============================== Application Entry Point ==============================
 def main() -> None:
     base_dir = os.path.dirname(os.path.abspath(__file__))
-    model_path = os.path.join(base_dir, "models", "ANN Model.keras")
+    models_dir = os.path.join(base_dir, "models")
 
     root = tk.Tk()
-    FashionMNISTApp(root, model_path)
+    FashionMNISTApp(root, models_dir)
     root.mainloop()
 
 
